@@ -4,6 +4,12 @@ Press a button to instantly turn the currently-animating character into a
 physics ragdoll. Uses Rapier 3D (`@dimforge/rapier3d-compat`) on top of the
 existing three.js + Vite app.
 
+> **Active ragdoll (s&box-style):** the capsule impl now drives each bone with
+> a PD "muscle" controller toward the held pose, so it sags/staggers/holds
+> instead of flopping limp — tuned live with the **muscle** slider. See
+> [`RAGDOLL_SBOX_PORT.md`](./RAGDOLL_SBOX_PORT.md) for the design and the port
+> details. Both impls now use the kinematic-to-dynamic lifecycle described below.
+
 ## Two implementations
 
 There are two ragdoll classes in `src/ragdoll.js`. The UI exposes a
@@ -194,10 +200,9 @@ Listed roughly in order of impact / ease.
    `BLOCK_DEFAULTS` are tuned for SMPL-X-scale humans (~1.7 m). Robots /
    stylized characters with different proportions might need overrides
    alongside `mapping` and `scale` in `rigs.js`.
-7. **Capsule ragdoll: kinematic mode.** Currently only `BlockRagdoll`
-   does kinematic-to-dynamic. The capsule impl still builds-on-click,
-   which means it loses the running-momentum transfer. Same pattern would
-   port over.
+7. ~~**Capsule ragdoll: kinematic mode.**~~ Done — the capsule impl now uses
+   the kinematic-to-dynamic lifecycle (momentum transfer) and adds an active
+   "muscle" PD drive. See [`RAGDOLL_SBOX_PORT.md`](./RAGDOLL_SBOX_PORT.md).
 8. **Get-up animation / pose blending out.** Reset currently snaps back to
    the snapshotted pose. A real game would lerp from the ragdoll's final
    pose into a "stand up" animation.
