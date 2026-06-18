@@ -134,6 +134,8 @@
           <label data-impl="capsule"><input type="checkbox" id="rd-min-len" checked /> min body length</label>
           <label data-impl="capsule"><input type="checkbox" id="rd-rigid-ext" checked /> rigid extremities</label>
           <label data-impl="capsule"><input type="checkbox" id="rd-rigid-torso" checked /> rigid torso</label>
+          <label data-impl="capsule" title="Active ragdoll: each bone gets a PD spring toward the held pose (s&box-style muscles)"><input type="checkbox" id="rd-active-drive" checked /> active drive (muscles)</label>
+          <label data-impl="capsule" title="0 = limp ragdoll, 1 = stiffly holds the pose. Live while ragdolling.">muscle <input type="range" id="rd-muscle" min="0" max="1" step="0.05" value="0.6" style="width: 80px; vertical-align: middle;" /></label>
           <label data-impl="block"><input type="checkbox" id="rd-fixed-head" checked /> fixed head</label>
           <label data-impl="block"><input type="checkbox" id="rd-fixed-handsfeet" checked /> fixed hands+feet</label>
           <label><input type="checkbox" id="rd-debug" /> debug capsules</label>

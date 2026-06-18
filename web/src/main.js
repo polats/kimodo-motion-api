@@ -869,6 +869,8 @@ function readRagdollOptions() {
     hingeKneesElbows: document.getElementById('rd-hinges').checked,
     rigidExtremities: document.getElementById('rd-rigid-ext').checked,
     rigidTorso: document.getElementById('rd-rigid-torso').checked,
+    activeDrive: document.getElementById('rd-active-drive')?.checked ?? true,
+    muscleStrength: parseFloat(document.getElementById('rd-muscle')?.value ?? '0.6'),
     fixedHead: document.getElementById('rd-fixed-head').checked,
     fixedHandsFeet: document.getElementById('rd-fixed-handsfeet').checked,
     debug: document.getElementById('rd-debug').checked,
@@ -888,17 +890,20 @@ function syncRagdollToggleVisibility() {
 }
 syncRagdollToggleVisibility()
 
-// Block impl uses a prebuilt kinematic ragdoll that tracks the bones every
-// frame. The Ragdoll button then just flips it from kinematic to dynamic.
-// Capsule impl keeps the old build-on-click behavior.
-async function setupBlockTracking() {
+// Both impls are prebuilt as kinematic ragdolls that track the bones every
+// frame; the Ragdoll button flips them from kinematic to dynamic (and, for the
+// capsule impl, engages the active-drive "muscles").
+async function setupTracking() {
   if (!currentRoot || !animator) return
   await ensurePhysics()
-  // Replace any existing ragdoll (capsule or stale block) before building.
+  // Replace any existing ragdoll before building.
   if (currentRagdoll) { currentRagdoll.dispose(); currentRagdoll = null }
   const options = readRagdollOptions()
-  console.log('[ragdoll] prebuilt block tracking with options:', options)
-  currentRagdoll = new BlockRagdoll({ animator, root: currentRoot, scene, options })
+  const impl = getImpl()
+  console.log(`[ragdoll] prebuilt ${impl} tracking with options:`, options)
+  currentRagdoll = impl === 'block'
+    ? new BlockRagdoll({ animator, root: currentRoot, scene, options })
+    : new Ragdoll({ animator, root: currentRoot, scene, options })
   // .activated stays false → kinematic tracking; pushKinematic runs each frame.
 }
 
@@ -912,11 +917,7 @@ function teardownRagdoll() {
 async function onImplChange() {
   syncRagdollToggleVisibility()
   ragdollBtn.textContent = 'Ragdoll'
-  if (getImpl() === 'block') {
-    await setupBlockTracking()
-  } else {
-    teardownRagdoll()
-  }
+  await setupTracking()
 }
 for (const r of document.querySelectorAll('input[name="rd-impl"]')) {
   r.addEventListener('change', () => onImplChange().catch(e => console.error(e)))
@@ -929,10 +930,15 @@ debugCheckbox?.addEventListener('change', () => {
   currentRagdoll?.setDebug?.(debugCheckbox.checked)
 })
 
-// Hook character load → rebuild block tracking against the new rig.
+// Muscle strength is live while ragdolling: 0 = limp, 1 = stiffly holds pose.
+const muscleSlider = document.getElementById('rd-muscle')
+muscleSlider?.addEventListener('input', () => {
+  currentRagdoll?.setStrength?.(parseFloat(muscleSlider.value))
+})
+
+// Hook character load → rebuild tracking ragdoll against the new rig.
 async function onCharacterChanged() {
-  if (getImpl() === 'block') await setupBlockTracking()
-  else teardownRagdoll()
+  await setupTracking()
 }
 
 const ragdollBtn = document.getElementById('ragdoll')
@@ -943,36 +949,12 @@ ragdollBtn?.addEventListener('click', async () => {
       setStatus('Load a character first.')
       return
     }
-    const impl = getImpl()
-
-    // BlockRagdoll path: tracking ↔ ragdolling toggle.
-    if (impl === 'block') {
-      if (!currentRagdoll) await setupBlockTracking()
-      if (!currentRagdoll) return
-      if (currentRagdoll.activated) {
-        currentRagdoll.deactivate()
-        ragdollBtn.textContent = 'Ragdoll'
-        if (animator) animator.playing = true
-        if (currentMotion && currentMotion._kind === 'mixamo') {
-          playMixamoAnimation(currentMotion.config).catch(e => console.error(e))
-        } else if (currentMotion && animator) {
-          animator.setMotion(currentMotion, { loop: true })
-        }
-        setStatus('Ragdoll cleared.')
-      } else {
-        currentRagdoll.activate()
-        ragdollBtn.textContent = 'Reset'
-        if (animator) animator.playing = false
-        stopMixamoMixer()
-        setStatus('Ragdoll active. Click Reset to restore.')
-      }
-      return
-    }
-
-    // Capsule path: build-on-click / dispose-on-click.
-    if (currentRagdoll) {
-      currentRagdoll.dispose()
-      currentRagdoll = null
+    // Both impls: tracking ↔ ragdolling toggle. Build (kinematic tracking) on
+    // first use, then flip dynamic on activate / restore on deactivate.
+    if (!currentRagdoll) await setupTracking()
+    if (!currentRagdoll) return
+    if (currentRagdoll.activated) {
+      currentRagdoll.deactivate()
       ragdollBtn.textContent = 'Ragdoll'
       if (animator) animator.playing = true
       if (currentMotion && currentMotion._kind === 'mixamo') {
@@ -981,16 +963,13 @@ ragdollBtn?.addEventListener('click', async () => {
         animator.setMotion(currentMotion, { loop: true })
       }
       setStatus('Ragdoll cleared.')
-      return
+    } else {
+      currentRagdoll.activate()
+      ragdollBtn.textContent = 'Reset'
+      if (animator) animator.playing = false
+      stopMixamoMixer()
+      setStatus('Ragdoll active. Click Reset to restore.')
     }
-    await ensurePhysics()
-    if (animator) animator.playing = false
-    stopMixamoMixer()
-    const options = readRagdollOptions()
-    console.log('[ragdoll] building (capsule) with options:', options)
-    currentRagdoll = new Ragdoll({ animator, root: currentRoot, scene, options })
-    ragdollBtn.textContent = 'Reset'
-    setStatus('Ragdoll active. Click Reset to restore.')
   } catch (e) {
     console.error(e)
     setStatus(`Ragdoll error: ${e.message}`)

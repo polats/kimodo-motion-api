@@ -11,12 +11,16 @@ import { KIMODO_CHILD, KIMODO_PARENT } from './rigs.js'
 
 let world = null
 let ready = false
-const syncFns = []  // run after each batch of world.step() calls
+const syncFns = []     // run after each batch of world.step() calls
+const preStepFns = []  // run before each world.step() (active-ragdoll muscle drive)
 
 export async function initPhysics() {
   if (ready) return
   await RAPIER.init()  // bundled WASM in the -compat build
   world = new RAPIER.World({ x: 0, y: -9.81, z: 0 })
+  // More solver iterations than the default (4) → stiffer, more stable joints,
+  // approaching s&box's high-substep solver. Cheap at this body count.
+  try { world.numSolverIterations = 12 } catch { /* older builds */ }
 
   // Visual floor in main.js sits at y=0; match it with a thick static cuboid.
   // Membership group 1, collides with everything (default 0xFFFF filter).
@@ -38,6 +42,7 @@ export function stepPhysics(deltaSeconds) {
   if (!ready) return
   accumulator += Math.min(deltaSeconds, 0.1)  // clamp huge deltas (tab unhide)
   while (accumulator >= FIXED_DT) {
+    for (const fn of preStepFns) fn(FIXED_DT)
     world.step()
     accumulator -= FIXED_DT
   }
@@ -96,12 +101,26 @@ export const RAGDOLL_DEFAULTS = {
   hingeKneesElbows: true,   // knees + elbows are 1-axis hinges with angle limits (vs free spherical)
   rigidExtremities: true,   // head/hands/feet rigidly fixed to parent (no 360° flopping)
   rigidTorso: true,         // spine + neck + collars fixed to parent → torso is one rigid block
+  // Active-ragdoll knobs (the s&box "feels alive" recipe):
+  tracking: true,           // build kinematic + track the animation, then transfer
+                            // momentum on activate() (vs falling dead from rest)
+  activeDrive: true,        // PD "muscles" drive each bone toward the held pose so the
+                            // figure fights gravity, staggers and settles instead of flopping
+  muscleStrength: 0.6,      // 0 = pure limp ragdoll, 1 = stiffly holds the pose
+  muscleDamping: 1.0,       // PD damping ratio (≈1 = critically damped, no wobble)
   debug: false,             // wireframe capsules over the skin
 }
 
 const MIN_BODY_LEN = 0.08
 const ANGULAR_DAMPING = 5.0
 const LINEAR_DAMPING = 0.3
+// Active drive supplies its own damping via the PD term, so the body damping
+// can be far lighter than the passive ragdoll's (which relied on it alone).
+const ACTIVE_ANGULAR_DAMPING = 1.0
+const ACTIVE_LINEAR_DAMPING = 0.2
+// muscleStrength = 1 maps to this spring frequency (Hz). The PD is
+// acceleration-based (inertia-normalized), so every bone feels equally stiff.
+const MUSCLE_MAX_FREQ = 9.0
 const HINGE_BONES = new Set(['left_knee', 'right_knee', 'left_elbow', 'right_elbow'])
 const RIGID_EXTREMITY_BONES = new Set(['head', 'left_wrist', 'right_wrist', 'left_foot', 'right_foot'])
 // Spine + neck + collars: in real anatomy these flex, but Rapier's spherical
@@ -119,20 +138,36 @@ export class Ragdoll {
     this.options = { ...RAGDOLL_DEFAULTS, ...options }
     this.debug = this.options.debug
 
-    this.bodies = []          // { kName, body, bone, bodyOriginToHead, bodyToBoneRot }
+    this.bodies = []          // { kName, body, bone, bodyOriginToHead, bodyToBoneRot, targetQ, driven }
     this.joints = []
     this.debugMeshes = []
     this.boneSnapshots = []   // for restore on dispose: { bone, position, quaternion }
     this._dfsOrdered = null
+    this.activated = false    // tracking (kinematic) → activated (dynamic). Mirrors BlockRagdoll.
 
     this._build()
+
+    if (!this.options.tracking) {
+      // Legacy path: bodies are dynamic from the start, so they're "active" now.
+      this.activated = true
+      if (this.options.activeDrive) this.captureTarget()
+    }
+
     this._syncFn = () => this._sync()
     syncFns.push(this._syncFn)
+    // Muscle drive runs before each physics substep while activated.
+    this._preStepFn = (dt) => { if (this.activated && this.options.activeDrive) this.applyDrive(dt) }
+    preStepFns.push(this._preStepFn)
   }
 
   _build() {
     const { mapping, bonesByName, _normName } = this.animator
     this.root.updateMatrixWorld(true)
+
+    // The active drive holds the torso up with muscles, so it must be free to
+    // flex. The rigid-torso fallback only exists to fake the cone limits that
+    // Rapier's JS spherical joints lack — drop it when muscles are doing that job.
+    if (this.options.activeDrive) this.options.rigidTorso = false
 
     // Resolve each kimodo joint → { bone, current world pos, current world rot }.
     const tmpScl = new THREE.Vector3()
@@ -219,12 +254,19 @@ export class Ragdoll {
       // arbitrary perpendicular axis — fine for step 2 (no joint limits).
       const bodyQuat = new THREE.Quaternion().setFromUnitVectors(UP, direction)
 
-      const bodyDesc = RAPIER.RigidBodyDesc.dynamic()
+      // Tracking mode builds kinematic bodies that follow the animation; they
+      // flip to dynamic in activate(), at which point Rapier hands the measured
+      // velocity to the ragdoll (momentum transfer). Otherwise build dynamic now.
+      const bodyDesc = (this.options.tracking
+        ? RAPIER.RigidBodyDesc.kinematicPositionBased()
+        : RAPIER.RigidBodyDesc.dynamic())
         .setTranslation(midpoint.x, midpoint.y, midpoint.z)
         .setRotation({ x: bodyQuat.x, y: bodyQuat.y, z: bodyQuat.z, w: bodyQuat.w })
-      if (this.options.damping) {
-        bodyDesc.setAngularDamping(ANGULAR_DAMPING)
-        bodyDesc.setLinearDamping(LINEAR_DAMPING)
+      // While tracking, damping is left off so Rapier measures the true
+      // kinematic velocity for momentum transfer — it's applied in activate().
+      if (this.options.damping && !this.options.tracking) {
+        bodyDesc.setAngularDamping(this.options.activeDrive ? ACTIVE_ANGULAR_DAMPING : ANGULAR_DAMPING)
+        bodyDesc.setLinearDamping(this.options.activeDrive ? ACTIVE_LINEAR_DAMPING : LINEAR_DAMPING)
       }
       const body = world.createRigidBody(bodyDesc)
 
@@ -247,7 +289,9 @@ export class Ragdoll {
         .applyQuaternion(bodyQuat.clone().invert())
 
       bodiesByKName[kName] = body
-      this.bodies.push({ kName, body, bone: info.bone, bodyOriginToHead, bodyToBoneRot })
+      // driven defaults true; the joint loop clears it for fixed (rigid) joints,
+      // which the PD must not fight. targetQ is filled by captureTarget().
+      this.bodies.push({ kName, body, bone: info.bone, bodyOriginToHead, bodyToBoneRot, targetQ: null, driven: true })
 
       if (this.debug) {
         const geom = new THREE.CapsuleGeometry(radius, Math.max(halfHeight * 2, 0.001), 4, 8)
@@ -282,6 +326,10 @@ export class Ragdoll {
       const isRigidTorso = !isRigidExt && this.options.rigidTorso && RIGID_TORSO_BONES.has(kName)
       const useFixed = isRigidExt || isRigidTorso
       const useHinge = !useFixed && this.options.hingeKneesElbows && HINGE_BONES.has(kName)
+      // A body rigidly fixed to its parent must not be muscle-driven — the PD
+      // torque would fight the fixed joint. Hinges/spherical stay driven.
+      const rec = this.bodies.find(b => b.kName === kName)
+      if (rec && useFixed) rec.driven = false
       let joint
       if (useFixed) {
         // Fixed joint: locks all 6 DoF. The two identity frames mean "preserve
@@ -409,6 +457,120 @@ export class Ragdoll {
     }
   }
 
+  // --- Active ragdoll lifecycle (kinematic tracking ↔ dynamic + muscles) ---
+
+  // Drive the kinematic bodies from the live bone transforms every frame, so
+  // Rapier measures the animation's velocity for momentum transfer on activate.
+  pushKinematic() {
+    if (this.activated || !this.options.tracking) return
+    this.root.updateMatrixWorld(true)
+    const boneP = new THREE.Vector3(), boneQ = new THREE.Quaternion(), s = new THREE.Vector3()
+    const bodyQ = new THREE.Quaternion(), inv = new THREE.Quaternion()
+    const offsetWorld = new THREE.Vector3(), bodyP = new THREE.Vector3()
+    for (const rec of this.bodies) {
+      rec.bone.matrixWorld.decompose(boneP, boneQ, s)
+      // Invert the build-time relationship boneWorldQ = bodyQ * bodyToBoneRot.
+      inv.copy(rec.bodyToBoneRot).invert()
+      bodyQ.copy(boneQ).multiply(inv)
+      offsetWorld.copy(rec.bodyOriginToHead).applyQuaternion(bodyQ)
+      bodyP.copy(boneP).sub(offsetWorld)
+      rec.body.setNextKinematicTranslation({ x: bodyP.x, y: bodyP.y, z: bodyP.z })
+      rec.body.setNextKinematicRotation({ x: bodyQ.x, y: bodyQ.y, z: bodyQ.z, w: bodyQ.w })
+    }
+  }
+
+  // Snapshot each body's current world orientation as the PD target — the pose
+  // the muscles will fight to hold once limp.
+  captureTarget() {
+    for (const rec of this.bodies) {
+      const r = rec.body.rotation()
+      rec.targetQ = new THREE.Quaternion(r.x, r.y, r.z, r.w)
+    }
+  }
+
+  setStrength(s) { this.options.muscleStrength = Math.max(0, Math.min(1, Number(s) || 0)) }
+
+  activate() {
+    if (this.activated) return
+    this._refreshSnapshots()
+    for (const rec of this.bodies) {
+      if (this.options.damping) {
+        rec.body.setAngularDamping(this.options.activeDrive ? ACTIVE_ANGULAR_DAMPING : ANGULAR_DAMPING)
+        rec.body.setLinearDamping(this.options.activeDrive ? ACTIVE_LINEAR_DAMPING : LINEAR_DAMPING)
+      }
+      rec.body.setBodyType(RAPIER.RigidBodyType.Dynamic, true)
+    }
+    this.activated = true
+    // Capture target AFTER the flip so it reflects the exact release pose.
+    if (this.options.activeDrive) this.captureTarget()
+  }
+
+  deactivate() {
+    if (!this.activated) return
+    for (const snap of this.boneSnapshots) {
+      snap.bone.position.copy(snap.position)
+      snap.bone.quaternion.copy(snap.quaternion)
+      snap.bone.updateMatrix()
+    }
+    this.root.updateMatrixWorld(true)
+    for (const rec of this.bodies) {
+      rec.body.setAngularDamping(0)
+      rec.body.setLinearDamping(0)
+      rec.body.setBodyType(RAPIER.RigidBodyType.KinematicPositionBased, true)
+    }
+    this.activated = false
+  }
+
+  // Per-body angular PD ("muscle") toward the target orientation. This is the
+  // JS-side stand-in for s&box's joint SetTargetRotation springs (Rapier's JS
+  // spherical/generic joints expose no motors). Acceleration-based: the torque
+  // is scaled by each body's principal inertia so the spring frequency — hence
+  // the felt stiffness — is uniform across big and small bones alike.
+  applyDrive(dt) {
+    const strength = this.options.muscleStrength
+    if (strength <= 0) return
+    const omega = 2 * Math.PI * (strength * MUSCLE_MAX_FREQ)
+    const kp = omega * omega
+    const kd = 2 * this.options.muscleDamping * omega
+    const qCur = new THREE.Quaternion(), qInv = new THREE.Quaternion(), qErr = new THREE.Quaternion()
+    const eWorld = new THREE.Vector3(), wWorld = new THREE.Vector3()
+    const eL = new THREE.Vector3(), wL = new THREE.Vector3()
+    const accL = new THREE.Vector3(), impulse = new THREE.Vector3()
+    for (const rec of this.bodies) {
+      if (!rec.driven || !rec.targetQ) continue
+      const r = rec.body.rotation()
+      qCur.set(r.x, r.y, r.z, r.w)
+      // Shortest-arc error rotation (world frame): target * current⁻¹.
+      qErr.copy(rec.targetQ).multiply(qInv.copy(qCur).invert())
+      if (qErr.w < 0) { qErr.x = -qErr.x; qErr.y = -qErr.y; qErr.z = -qErr.z; qErr.w = -qErr.w }
+      const sinHalf = Math.sqrt(qErr.x * qErr.x + qErr.y * qErr.y + qErr.z * qErr.z)
+      const angle = 2 * Math.atan2(sinHalf, qErr.w)
+      if (sinHalf > 1e-6) eWorld.set(qErr.x, qErr.y, qErr.z).multiplyScalar(angle / sinHalf)
+      else eWorld.set(0, 0, 0)
+      const w = rec.body.angvel()
+      wWorld.set(w.x, w.y, w.z)
+      // PD acceleration in the body-local principal frame.
+      qInv.copy(qCur).invert()
+      eL.copy(eWorld).applyQuaternion(qInv)
+      wL.copy(wWorld).applyQuaternion(qInv)
+      accL.set(kp * eL.x - kd * wL.x, kp * eL.y - kd * wL.y, kp * eL.z - kd * wL.z)
+      const I = rec.body.principalInertia()
+      impulse.set(I.x * accL.x, I.y * accL.y, I.z * accL.z).multiplyScalar(dt).applyQuaternion(qCur)
+      rec.body.applyTorqueImpulse({ x: impulse.x, y: impulse.y, z: impulse.z }, true)
+    }
+  }
+
+  _refreshSnapshots() {
+    this.boneSnapshots.length = 0
+    const { mapping, bonesByName, _normName } = this.animator
+    for (const [, tName] of Object.entries(mapping)) {
+      if (!tName) continue
+      const bone = bonesByName[_normName(tName)]
+      if (!bone) continue
+      this.boneSnapshots.push({ bone, position: bone.position.clone(), quaternion: bone.quaternion.clone() })
+    }
+  }
+
   dispose() {
     // Restore bone local pose so the character snaps back to its pre-ragdoll
     // configuration. Animator/mixer can resume from there.
@@ -429,6 +591,8 @@ export class Ragdoll {
 
     const idx = syncFns.indexOf(this._syncFn)
     if (idx >= 0) syncFns.splice(idx, 1)
+    const pidx = preStepFns.indexOf(this._preStepFn)
+    if (pidx >= 0) preStepFns.splice(pidx, 1)
 
     this.bodies.length = 0
     this.joints.length = 0
