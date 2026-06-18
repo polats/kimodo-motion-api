@@ -3,3 +3,4 @@ dist
 .env
 .env.local
 .vite
+scripts/ragdoll_demo.gif
